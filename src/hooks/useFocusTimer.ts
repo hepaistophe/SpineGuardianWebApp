@@ -34,14 +34,28 @@ export function useFocusTimer({
     return { ...saved, remainingMs: remaining };
   });
 
-  const lastTickRef = useRef<number>(Date.now());
   const stretchFiredRef = useRef(false);
+
+  // Refs for callbacks and timer state to prevent unnecessary interval restarts and side-effect issues
+  const onTickRef = useRef(onTick);
+  const onStretchNeededRef = useRef(onStretchNeeded);
+  const timerRef = useRef(timer);
+
+  // Synchronize refs on every render
+  useEffect(() => {
+    onTickRef.current = onTick;
+    onStretchNeededRef.current = onStretchNeeded;
+  }, [onTick, onStretchNeeded]);
+
+  useEffect(() => {
+    timerRef.current = timer;
+  }, [timer]);
 
   const persist = useCallback((next: TimerSnapshot) => {
     saveTimer(next);
     setTimer(next);
-    onTick?.(next);
-  }, [onTick]);
+    onTickRef.current?.(next);
+  }, []);
 
   const start = useCallback(() => {
     stretchFiredRef.current = false;
@@ -53,34 +67,53 @@ export function useFocusTimer({
       isRunning: true,
       endAt: Date.now() + total,
       sessionFocusSeconds: 0,
+      sessionStartAt: Date.now(),
     };
-    lastTickRef.current = Date.now();
     persist(next);
   }, [persist, settings.intervalMinutes]);
 
   const pause = useCallback(() => {
-    const remaining = computeRemaining(timer);
+    const currentTimer = timerRef.current;
+    const remaining = computeRemaining(currentTimer);
+
+    if (currentTimer.phase === "focusing" && currentTimer.sessionFocusSeconds > 0) {
+      addFocusSeconds(currentTimer.sessionFocusSeconds);
+    }
+
     persist({
-      ...timer,
+      ...currentTimer,
       phase: "paused",
       remainingMs: remaining,
       isRunning: false,
       endAt: null,
+      sessionFocusSeconds: 0,
+      sessionStartAt: null,
     });
-  }, [persist, timer]);
+  }, [persist]);
 
   const resume = useCallback(() => {
+    const currentTimer = timerRef.current;
+    const remaining = computeRemaining(currentTimer);
     persist({
-      ...timer,
-      phase: timer.phase === "paused" ? "focusing" : timer.phase,
+      ...currentTimer,
+      phase: currentTimer.phase === "paused" ? "focusing" : currentTimer.phase,
       isRunning: true,
-      endAt: Date.now() + timer.remainingMs,
+      endAt: Date.now() + remaining,
+      totalMs: currentTimer.totalMs, // Retain original totalMs to preserve Circular UI progress
+      remainingMs: remaining,
+      sessionFocusSeconds: 0,
+      sessionStartAt: Date.now(), // Reset stopwatch sub-session start point
     });
-    lastTickRef.current = Date.now();
-  }, [persist, timer]);
+  }, [persist]);
 
   const reset = useCallback(() => {
     stretchFiredRef.current = false;
+    const currentTimer = timerRef.current;
+
+    if (currentTimer.phase === "focusing" && currentTimer.sessionFocusSeconds > 0) {
+      addFocusSeconds(currentTimer.sessionFocusSeconds);
+    }
+
     const total = msFromMinutes(settings.intervalMinutes);
     const next: TimerSnapshot = {
       phase: "idle",
@@ -89,6 +122,7 @@ export function useFocusTimer({
       isRunning: false,
       endAt: null,
       sessionFocusSeconds: 0,
+      sessionStartAt: null,
     };
     persist(next);
   }, [persist, settings.intervalMinutes]);
@@ -102,11 +136,11 @@ export function useFocusTimer({
       totalMs: total,
       isRunning: true,
       endAt: Date.now() + total,
-      sessionFocusSeconds: timer.sessionFocusSeconds,
+      sessionFocusSeconds: 0,
+      sessionStartAt: null,
     };
-    lastTickRef.current = Date.now();
     persist(next);
-  }, [persist, timer.sessionFocusSeconds]);
+  }, [persist]);
 
   const dismissStretch = useCallback(() => {
     stretchFiredRef.current = false;
@@ -117,11 +151,11 @@ export function useFocusTimer({
       totalMs: total,
       isRunning: true,
       endAt: Date.now() + total,
-      sessionFocusSeconds: timer.sessionFocusSeconds,
+      sessionFocusSeconds: 0,
+      sessionStartAt: Date.now(),
     };
-    lastTickRef.current = Date.now();
     persist(next);
-  }, [persist, settings.intervalMinutes, timer.sessionFocusSeconds]);
+  }, [persist, settings.intervalMinutes]);
 
   // Tick loop
   useEffect(() => {
@@ -129,106 +163,125 @@ export function useFocusTimer({
 
     const id = window.setInterval(() => {
       const now = Date.now();
-      const deltaSec = Math.floor((now - lastTickRef.current) / 1000);
-      lastTickRef.current = now;
+      const currentTimer = timerRef.current;
+      
+      const remaining = currentTimer.endAt
+        ? Math.max(0, currentTimer.endAt - now)
+        : currentTimer.remainingMs;
 
-      setTimer((prev) => {
-        const remaining = prev.endAt
-          ? Math.max(0, prev.endAt - now)
-          : prev.remainingMs;
+      let sessionFocus = currentTimer.sessionFocusSeconds;
+      if (currentTimer.phase === "focusing" && currentTimer.sessionStartAt) {
+        // Calculate absolute elapsed focus seconds in this sub-session
+        const elapsedMs = Math.max(0, now - currentTimer.sessionStartAt);
+        sessionFocus = Math.floor(elapsedMs / 1000);
+      }
 
-        let sessionFocus = prev.sessionFocusSeconds;
-        if (prev.phase === "focusing" && deltaSec > 0) {
-          sessionFocus += deltaSec;
-          addFocusSeconds(deltaSec);
+      let next: TimerSnapshot = {
+        ...currentTimer,
+        remainingMs: remaining,
+        sessionFocusSeconds: sessionFocus,
+      };
+
+      if (remaining <= 0) {
+        if (currentTimer.phase === "focusing") {
+          if (sessionFocus > 0) {
+            addFocusSeconds(sessionFocus);
+          }
+          next = {
+            ...next,
+            phase: "stretch_needed" as TimerPhase,
+            isRunning: false,
+            endAt: null,
+            remainingMs: 0,
+            sessionFocusSeconds: 0,
+            sessionStartAt: null,
+          };
+          saveTimer(next);
+          setTimer(next);
+          onTickRef.current?.(next); // Sync stats
+
+          if (!stretchFiredRef.current) {
+            stretchFiredRef.current = true;
+            queueMicrotask(() => {
+              onStretchNeededRef.current?.();
+            });
+          }
+          return;
         }
 
-        const next: TimerSnapshot = {
-          ...prev,
-          remainingMs: remaining,
-          sessionFocusSeconds: sessionFocus,
-        };
+        if (currentTimer.phase === "break") {
+          next = {
+            ...next,
+            phase: "stretch_needed" as TimerPhase,
+            isRunning: false,
+            endAt: null,
+            remainingMs: 0,
+            sessionFocusSeconds: 0,
+            sessionStartAt: null,
+          };
+          saveTimer(next);
+          setTimer(next);
+          onTickRef.current?.(next);
 
-        if (remaining <= 0) {
-          if (prev.phase === "focusing") {
-            saveTimer({ ...next, phase: "stretch_needed", isRunning: false, endAt: null });
-            if (!stretchFiredRef.current) {
-              stretchFiredRef.current = true;
-              queueMicrotask(() => onStretchNeeded());
-            }
-            return {
-              ...next,
-              phase: "stretch_needed" as TimerPhase,
-              isRunning: false,
-              endAt: null,
-              remainingMs: 0,
-            };
+          if (!stretchFiredRef.current) {
+            stretchFiredRef.current = true;
+            queueMicrotask(() => {
+              onStretchNeededRef.current?.();
+            });
           }
-
-          if (prev.phase === "break") {
-            saveTimer({ ...next, phase: "stretch_needed", isRunning: false, endAt: null });
-            if (!stretchFiredRef.current) {
-              stretchFiredRef.current = true;
-              queueMicrotask(() => onStretchNeeded());
-            }
-            return {
-              ...next,
-              phase: "stretch_needed" as TimerPhase,
-              isRunning: false,
-              endAt: null,
-              remainingMs: 0,
-            };
-          }
+          return;
         }
+      }
 
-        saveTimer(next);
-        onTick?.(next);
-        return next;
-      });
+      saveTimer(next);
+      setTimer(next);
     }, 1000);
 
     return () => clearInterval(id);
-  }, [timer.isRunning, timer.phase, onStretchNeeded, onTick]);
+  }, [timer.isRunning, timer.phase]);
 
   // Visibility drift correction
   useEffect(() => {
     const onVisibility = () => {
-      if (document.visibilityState !== "visible" || !timer.isRunning) return;
-      const remaining = computeRemaining(timer);
-      setTimer((prev) => {
-        const next = { ...prev, remainingMs: remaining };
-        saveTimer(next);
-        return next;
-      });
+      const currentTimer = timerRef.current;
+      if (document.visibilityState !== "visible" || !currentTimer.isRunning) return;
+      const remaining = computeRemaining(currentTimer);
+      const next = { ...currentTimer, remainingMs: remaining };
+      saveTimer(next);
+      setTimer(next);
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [timer]);
+  }, []); // Registered once!
 
   // Sync interval when settings change (next cycle)
   useEffect(() => {
-    if (timer.phase === "idle") {
+    const currentTimer = timerRef.current;
+    if (currentTimer.phase === "idle") {
       const total = msFromMinutes(settings.intervalMinutes);
-      setTimer((prev) => {
-        const next = { ...prev, remainingMs: total, totalMs: total };
-        saveTimer(next);
-        return next;
-      });
+      const next = { ...currentTimer, remainingMs: total, totalMs: total };
+      saveTimer(next);
+      setTimer(next);
     }
   }, [settings.intervalMinutes, timer.phase]);
 
   const toggle = useCallback(() => {
-    if (timer.phase === "idle") {
+    const currentTimer = timerRef.current;
+    if (currentTimer.phase === "idle") {
       start();
       return;
     }
-    if (timer.phase === "stretch_needed") return;
-    if (timer.isRunning) {
+    if (currentTimer.phase === "stretch_needed") return;
+    if (currentTimer.isRunning) {
       pause();
-    } else if (timer.phase === "paused" || timer.phase === "focusing" || timer.phase === "break") {
+    } else if (
+      currentTimer.phase === "paused" ||
+      currentTimer.phase === "focusing" ||
+      currentTimer.phase === "break"
+    ) {
       resume();
     }
-  }, [pause, resume, start, timer]);
+  }, [pause, resume, start]);
 
   return {
     timer,

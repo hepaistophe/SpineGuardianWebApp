@@ -36,6 +36,7 @@ export interface TimerSnapshot {
   isRunning: boolean;
   endAt: number | null;
   sessionFocusSeconds: number;
+  sessionStartAt?: number | null;
 }
 
 export interface StretchStep {
